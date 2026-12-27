@@ -4,35 +4,32 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
+    paths:
+      - 'ios/**'
+      - '.github/workflows/ios-dylib.yml'
 
 jobs:
   build:
     runs-on: macos-15
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Show source
+        run: ls -l ios
+
       - name: Compile dylib
         run: |
           set -euo pipefail
-
-          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-          echo "SDK: $SDK"
-
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          echo "SDK=$SDK"
           xcrun -sdk iphoneos clang \
-            -arch arm64 \
-            -dynamiclib \
-            -fobjc-arc \
-            -O2 \
+            -arch arm64 -arch arm64e \
+            -dynamiclib -fobjc-arc -O2 \
             -isysroot "$SDK" \
             -miphoneos-version-min=14.0 \
-            -framework Foundation \
-            -framework UIKit \
-            -framework WebKit \
-            -o ios/CookieGrabber.dylib \
-            ios/CookieGrabber.m
-
+            -framework Foundation -framework UIKit -framework WebKit \
+            -o ios/CookieGrabber.dylib ios/CookieGrabber.m
           codesign -s - --force ios/CookieGrabber.dylib || true
           ls -lh ios/CookieGrabber.dylib
 
@@ -41,3 +38,4 @@ jobs:
         with:
           name: CookieGrabber.dylib
           path: ios/CookieGrabber.dylib
+          if-no-files-found: error
