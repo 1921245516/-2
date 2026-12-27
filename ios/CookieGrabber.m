@@ -6,11 +6,13 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <WebKit/WebKit.h>
+#import <QuartzCore/QuartzCore.h>
 
 static NSString *const kDefaultServer = @"http://192.168.1.100:8321";
 static NSString *const kServerKey     = @"ysp_server";
 static NSMutableDictionary<NSString *, NSString *> *gPairs = nil;
 static BOOL gAsked = NO;
+static void ysp_ask_server(void);
 
 static BOOL ysp_relevant(NSString *dom) {
     NSString *d = [(dom ?: @"") lowercaseString];
@@ -95,7 +97,18 @@ static void ysp_flush(NSString *tag) {
         @"ts": @([[NSDate date] timeIntervalSince1970]),
     };
     r.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
-    [[[NSURLSession sharedSession] dataTaskWithRequest:r] resume];
+    NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithRequest:r
+        completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+            NSInteger code = [(NSHTTPURLResponse *)resp statusCode];
+            if (err || code >= 400) {
+                // 连不上/被拒：把地址作废，下次自动重新问一遍
+                [[NSUserDefaults standardUserDefaults] removeObjectForKey:kServerKey];
+                [[NSUserDefaults standardUserDefaults] synchronize];
+                gAsked = NO;
+                ysp_ask_server();
+            }
+        }];
+    [task resume];
 
     NSLog(@"[ysp-grab] flushed %lu chars", (unsigned long)ck.length);
 }
@@ -115,6 +128,28 @@ static void ysp_collect(void) {
     }
 }
 
+static void ysp_add_button(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIWindow *w = nil;
+        for (UIWindow *x in UIApplication.sharedApplication.windows) { if (x.isKeyWindow) { w = x; break; } }
+        if (!w) w = UIApplication.sharedApplication.keyWindow;
+        if (!w) return;
+        if ([w viewWithTag:9527]) return;
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+        b.tag = 9527;
+        b.frame = CGRectMake(10, 150, 44, 44);
+        b.backgroundColor = [UIColor colorWithWhite:0 alpha:0.35];
+        b.layer.cornerRadius = 22;
+        b.titleLabel.font = [UIFont systemFontOfSize:22];
+        [b setTitle:@"\U0001F36A" forState:UIControlStateNormal];
+        [b addAction:[UIAction actionWithHandler:^(__kindof UIAction *act) {
+            gAsked = NO;
+            ysp_ask_server();
+        }] forControlEvents:UIControlEventTouchUpInside];
+        [w addSubview:b];
+    });
+}
+
 __attribute__((constructor)) static void ysp_grab_init(void) {
     gPairs = [NSMutableDictionary dictionary];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -122,9 +157,11 @@ __attribute__((constructor)) static void ysp_grab_init(void) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             ysp_flush(@"boot");
         });
+        ysp_add_button();
         [NSTimer scheduledTimerWithTimeInterval:30 repeats:YES block:^(NSTimer *t) {
             ysp_collect();
             ysp_flush(@"tick");
+            ysp_add_button();
         }];
     });
 }
