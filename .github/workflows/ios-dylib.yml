@@ -1,23 +1,43 @@
 name: build-ios-dylib
+
 on:
   workflow_dispatch:
   push:
-    paths: ['ios/**', '.github/workflows/ios-dylib.yml']
+    branches: [main]
+
 jobs:
   build:
     runs-on: macos-14
+
     steps:
-      - uses: actions/checkout@v4
-      - name: compile dylib
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compile dylib
         run: |
+          set -euo pipefail
+
           SDK=$(xcrun --sdk iphoneos --show-sdk-path)
-          xcrun -sdk iphoneos clang -arch arm64 -dynamiclib -fobjc-arc -O2 \
-            -isysroot "$SDK" -miphoneos-version-min=14.0 \
-            -framework Foundation -framework UIKit -framework WebKit \
-            -o ios/CookieGrabber.dylib ios/CookieGrabber.m
+          echo "SDK: $SDK"
+
+          xcrun -sdk iphoneos clang \
+            -arch arm64 \
+            -dynamiclib \
+            -fobjc-arc \
+            -O2 \
+            -isysroot "$SDK" \
+            -miphoneos-version-min=14.0 \
+            -framework Foundation \
+            -framework UIKit \
+            -framework WebKit \
+            -o ios/CookieGrabber.dylib \
+            ios/CookieGrabber.m
+
           codesign -s - --force ios/CookieGrabber.dylib || true
           ls -lh ios/CookieGrabber.dylib
-      - uses: actions/upload-artifact@v4
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
         with:
           name: CookieGrabber.dylib
           path: ios/CookieGrabber.dylib
