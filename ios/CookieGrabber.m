@@ -13,6 +13,7 @@
 #include <netdb.h>
 #include <unistd.h>
 #include <string.h>
+#include <stdlib.h>
 
 #define YSP_VER @"3.3.0"
 
@@ -186,11 +187,17 @@ static void ysp_flush(NSString *tag) {
     });
     // 3) POST 到电脑（socket，绕 ATS）
     NSString *base = ysp_server();
-    char host[128]; int port = 8321;
-    if (!ysp_parse_base(base, host, sizeof(host), &port)) {
+    char hostBuf[128];
+    int port = 8321;
+    if (!ysp_parse_base(base, hostBuf, sizeof(hostBuf), &port)) {
         ysp_log_doc(@"ysp_last.txt", @"地址解析失败：%@", base);
         return;
     }
+
+    // 关键修复：使用动态内存，block 可以安全捕获指针
+    char *host = strdup(hostBuf);
+    if (!host) return;
+
     NSDictionary *body = @{
         @"cookie": ck,
         @"bundle": [NSBundle mainBundle].bundleIdentifier ?: @"ios",
@@ -199,14 +206,25 @@ static void ysp_flush(NSString *tag) {
         @"ver": YSP_VER,
     };
     NSData *jd = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
-    if (!jd.length) return;
+    if (!jd.length) {
+        free(host);
+        return;
+    }
+
     NSString *hostS = [NSString stringWithUTF8String:host];
     int plen = (int)jd.length;
     char *jb = (char *)malloc(plen + 1);
-    memcpy(jb, jd.bytes, plen); jb[plen] = 0;
+    if (!jb) {
+        free(host);
+        return;
+    }
+    memcpy(jb, jd.bytes, plen);
+    jb[plen] = 0;
+
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         int code = ysp_http_post(host, port, "/api/ios/push", jb, plen);
         free(jb);
+        free(host);
         ysp_log_doc(@"ysp_last.txt", @"POST %@:%d -> %d  (%@)", hostS, port, code, tag);
         if (code != 200) {
             // 失败一次就提示一次，方便当场改地址
