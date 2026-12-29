@@ -2,18 +2,6 @@
 // 作者：晚安vx：cwl-24-60
 // 编译：GitHub Actions（.github/workflows/ios-dylib.yml）或 macOS build_dylib.sh
 // 注入：TrollStore + TrollFools
-//
-// v3.4.0 改了什么（针对「手机 Safari 能打开电脑页面，但 App / 克隆体推不上来」）：
-//   1. 失败原因写清楚：EPERM=本地网络权限被拒（最常见）、ECONNREFUSED=端口/防火墙、
-//      ETIMEDOUT=不同网段……，直接显示在弹窗和日志里；
-//   2. 失败弹窗给四个出口：去设置开权限 / 用 Safari 送一次 / 改地址 / 知道了；
-//   3. Safari 兜底：socket 走不通时，用 openURL 让 Safari 去发同一个 push（GET + b64），
-//      Safari 有本地网络权限，网页能打开就能送；
-//   4. 🍪 按钮点开是「状态面板」：当前地址、抓到几项 cookie、最近一次结果、成功/失败计数；
-//   5. 地址：弹窗 / Documents/ysp_server.txt 都能配，没配过时自动从剪贴板里找
-//      http://192.168.x.x:8321 这种地址（多开克隆体不用一个个手填）；
-//   6. 剪贴板只在 cookie 变了才写一次（旧版每 30 秒覆盖一次剪贴板，很烦）；
-//   7. 日志里记每次抓取的数量（jar / webkit / 合并），cookie 为 0 时一眼能看出来。
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
@@ -26,10 +14,10 @@
 #include <unistd.h>
 #include <errno.h>
 #include <string.h>
+#include <stdlib.h>
 
 #define YSP_VER @"3.4.0"
 
-// 地址不写死：优先 NSUserDefaults（弹窗存的），其次 Documents/ysp_server.txt，都没有才用这个占位
 static NSString *const kDefaultServer = @"http://192.168.1.100:8321";
 static NSString *const kServerKey     = @"ysp_server";
 
@@ -49,7 +37,6 @@ static void ysp_push_via_safari(void);
 static void ysp_collect(void);
 static void ysp_flush(NSString *tag);
 
-// ---------- 路径 / 小工具
 static NSString *ysp_doc_path(NSString *name) {
     NSString *doc = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     return doc.length ? [doc stringByAppendingPathComponent:name] : nil;
@@ -59,7 +46,6 @@ static NSString *ysp_trim(NSString *s) {
     return [(s ?: @"") stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
 }
 
-// 补 http://、去尾斜杠
 static NSString *ysp_normalize(NSString *s) {
     s = ysp_trim(s);
     if (!s.length) return @"";
@@ -68,7 +54,6 @@ static NSString *ysp_normalize(NSString *s) {
     return s;
 }
 
-// ---------- 沙盒日志（排查用：文件 App / Filza / iMazing 能直接看）
 static void ysp_log_doc(NSString *name, NSString *fmt, ...) {
     va_list ap; va_start(ap, fmt);
     NSString *line = [[NSString alloc] initWithFormat:fmt arguments:ap];
@@ -103,7 +88,6 @@ static NSString *ysp_header(void) {
     return [parts componentsJoinedByString:@"; "];
 }
 
-// ---------- 地址
 static void ysp_save_server(NSString *v) {
     v = ysp_normalize(v);
     if (!v.length) return;
@@ -142,7 +126,6 @@ static NSString *ysp_server(void) {
     return kDefaultServer;
 }
 
-// 从一段文字（剪贴板）里抠出 http://x.x.x.x:8321 或 x.x.x.x:8321
 static NSString *ysp_scan_addr(NSString *text) {
     if (!text.length) return @"";
     NSRegularExpression *re = [NSRegularExpression
@@ -178,8 +161,6 @@ static BOOL ysp_parse_base(NSString *base, char *host, size_t hn, int *port) {
     return YES;
 }
 
-// ---------- HTTP POST（BSD socket，绕开 ATS 对明文 http 的拦截）
-// 返回 200=成功，400=电脑回了 4xx/5xx，500=别的问题；stage/errOut 给排错用
 static int ysp_http_post(const char *host, int port, const char *path, const char *json, int len,
                          int *stageOut, int *errOut) {
     *stageOut = 0;
@@ -243,7 +224,6 @@ static NSString *ysp_err_desc(int stage, int e) {
     return @"未知错误";
 }
 
-// ---------- 当前顶层 ViewController
 static UIViewController *ysp_top_vc(void) {
     UIWindow *w = nil;
     if (@available(iOS 13.0, *)) {
@@ -261,7 +241,6 @@ static UIViewController *ysp_top_vc(void) {
     return vc;
 }
 
-// ---------- 地址弹窗
 static void ysp_ask_server(void) {
     if (gAsking) return;
     gAsking = YES;
@@ -305,7 +284,6 @@ static void ysp_ask_server(void) {
     });
 }
 
-// ---------- 失败解释弹窗（每次启动最多一次）
 static void ysp_fail_alert(NSString *desc) {
     dispatch_async(dispatch_get_main_queue(), ^{
         UIViewController *vc = ysp_top_vc();
@@ -331,16 +309,21 @@ static void ysp_fail_alert(NSString *desc) {
     });
 }
 
-// ---------- Safari 兜底：让 Safari 去发同一个 push（GET + b64）
 static void ysp_push_via_safari(void) {
     NSString *ck = ysp_header();
     if (ck.length < 8) {
         gLastMsg = @"没抓到 cookie，Safari 也没东西可送";
         return;
     }
+
     NSString *base = ysp_server();
-    char host[128]; int port = 8321;
-    if (!ysp_parse_base(base, host, sizeof(host), &port)) return;
+    char hostBuf[128];
+    int port = 8321;
+    if (!ysp_parse_base(base, hostBuf, sizeof(hostBuf), &port)) return;
+
+    char *host = strdup(hostBuf);
+    if (!host) return;
+
     NSDictionary *body = @{
         @"cookie": ck,
         @"bundle": [NSBundle mainBundle].bundleIdentifier ?: @"ios",
@@ -349,20 +332,27 @@ static void ysp_push_via_safari(void) {
         @"ver": YSP_VER,
     };
     NSData *jd = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
-    if (!jd.length) return;
+    if (!jd.length) {
+        free(host);
+        return;
+    }
+
     NSString *b64 = [jd base64EncodedStringWithOptions:0];
-    // 只留字母数字，其余全 percent-encode，免得 + / = 在 query 里被吃掉
     NSString *esc = [b64 stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet alphanumericCharacterSet]];
     NSString *us = [NSString stringWithFormat:@"http://%s:%d/api/ios/push?b64=%@", host, port, esc];
     NSURL *u = [NSURL URLWithString:us];
+
+    ysp_log_doc(@"ysp_last.txt", @"交给 Safari 送：%s:%d (%lu 字节)",
+                host, port, (unsigned long)us.length);
+
+    free(host);
+
     if (!u) return;
-    ysp_log_doc(@"ysp_last.txt", @"交给 Safari 送：%s:%d (%lu 字节)", host, port, (unsigned long)us.length);
     dispatch_async(dispatch_get_main_queue(), ^{
         [[UIApplication sharedApplication] openURL:u options:@{} completionHandler:nil];
     });
 }
 
-// ---------- 推一次
 static void ysp_flush(NSString *tag) {
     NSString *ck = ysp_header();
     if (ck.length < 8) {
@@ -371,27 +361,31 @@ static void ysp_flush(NSString *tag) {
         return;
     }
 
-    // 1) 落沙盒，「文件」App / Filza / iMazing 可取
     NSString *doc = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     if (doc.length) {
         [ck writeToFile:[doc stringByAppendingPathComponent:@"ysp_cookie.txt"]
              atomically:YES encoding:NSUTF8StringEncoding error:nil];
     }
-    // 2) 剪贴板：变了才写，别每 30 秒盖掉用户自己的东西
+
     if (![ck isEqualToString:gLastClip]) {
         gLastClip = ck;
         dispatch_async(dispatch_get_main_queue(), ^{
             [UIPasteboard generalPasteboard].string = ck;
         });
     }
-    // 3) POST 到电脑（socket，绕 ATS）
+
     NSString *base = ysp_server();
-    char host[128]; int port = 8321;
-    if (!ysp_parse_base(base, host, sizeof(host), &port)) {
+    char hostBuf[128];
+    int port = 8321;
+    if (!ysp_parse_base(base, hostBuf, sizeof(hostBuf), &port)) {
         gLastMsg = [NSString stringWithFormat:@"地址解析失败：%@", base];
         ysp_log_doc(@"ysp_last.txt", @"[%@] %@", tag, gLastMsg);
         return;
     }
+
+    char *host = strdup(hostBuf);
+    if (!host) return;
+
     NSDictionary *body = @{
         @"cookie": ck,
         @"bundle": [NSBundle mainBundle].bundleIdentifier ?: @"ios",
@@ -400,35 +394,49 @@ static void ysp_flush(NSString *tag) {
         @"ver": YSP_VER,
     };
     NSData *jd = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
-    if (!jd.length) return;
+    if (!jd.length) {
+        free(host);
+        return;
+    }
+
     NSString *hostS = [NSString stringWithUTF8String:host] ?: @"?";
     int plen = (int)jd.length;
     char *jb = (char *)malloc((size_t)plen + 1);
-    memcpy(jb, jd.bytes, (size_t)plen); jb[plen] = 0;
+    if (!jb) {
+        free(host);
+        return;
+    }
+    memcpy(jb, jd.bytes, (size_t)plen);
+    jb[plen] = 0;
 
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         int stage = 0, e = 0;
         int code = ysp_http_post(host, port, "/api/ios/push", jb, plen, &stage, &e);
+
         free(jb);
+
         NSString *desc;
         if (code == 200) {
-            gOkCount += 1; gFailCount = 0;
-            desc = [NSString stringWithFormat:@"成功 -> %@:%d", hostS, port];
+            gOkCount += 1;
+            gFailCount = 0;
+            desc = [NSString stringWithFormat:@"成功 -> %s:%d", host, port];
         } else {
             gFailCount += 1;
-            desc = [NSString stringWithFormat:@"失败 -> %@:%d | %@", hostS, port, ysp_err_desc(stage, e)];
+            desc = [NSString stringWithFormat:@"失败 -> %s:%d | %@", host, port, ysp_err_desc(stage, e)];
             if (!gFailAlertShown) {
                 gFailAlertShown = YES;
                 ysp_fail_alert(desc);
             }
         }
+
         gLastMsg = desc;
         ysp_log_doc(@"ysp_last.txt", @"[%@] %@（抓取 jar=%ld wk=%ld 合并=%lu）",
                     tag, desc, (long)gJarN, (long)gWkDn, (unsigned long)gPairs.count);
+
+        free(host);
     });
 }
 
-// ---------- 抓 cookie
 static void ysp_collect(void) {
     NSArray<NSHTTPCookie *> *jar = [NSHTTPCookieStorage sharedHTTPCookieStorage].cookies ?: @[];
     for (NSHTTPCookie *c in jar) ysp_add(c);
@@ -444,7 +452,6 @@ static void ysp_collect(void) {
     }
 }
 
-// ---------- 🍪 状态面板
 static void ysp_show_status(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         UIViewController *vc = ysp_top_vc();
@@ -508,7 +515,6 @@ __attribute__((constructor)) static void ysp_grab_init(void) {
     ysp_log_doc(@"ysp_boot.txt", @"dylib 已加载 v%@ bundle=%@", YSP_VER,
                 [NSBundle mainBundle].bundleIdentifier ?: @"?");
 
-    // 还没配过地址：先看剪贴板（多开克隆体不用逐个手填），没有就弹窗
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         if (ysp_configured()) return;
